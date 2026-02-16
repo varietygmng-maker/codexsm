@@ -1,0 +1,152 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Snapverse</title>
+  <script src="https://cdn.socket.io/4.8.1/socket.io.min.js"></script>
+  <style>
+    :root { color-scheme: dark; --bg:#0b0d13; --panel:#151925; --text:#eff3ff; --muted:#8e99b3; --accent:#ff4057; }
+    * { box-sizing:border-box; font-family: Inter, system-ui, sans-serif; }
+    body { margin:0; background:var(--bg); color:var(--text); }
+    .app { max-width:900px; margin:0 auto; padding:12px; }
+    .card { background:var(--panel); border-radius:14px; padding:12px; margin:10px 0; }
+    input,textarea,button,select { width:100%; padding:10px; border-radius:10px; border:1px solid #2d354f; background:#0f1422; color:var(--text); }
+    button { cursor:pointer; }
+    .row { display:flex; gap:8px; }
+    .row > * { flex:1; }
+    .nav { position:sticky; top:0; display:flex; gap:8px; background:var(--bg); padding:8px 0; z-index:4; }
+    .nav button { font-size:12px; }
+    .hidden { display:none; }
+    .post-media { width:100%; border-radius:10px; margin-top:8px; max-height:420px; object-fit:cover; }
+    .meta { color:var(--muted); font-size:12px; }
+    .like.liked { background:var(--accent); border-color:var(--accent); }
+    .pill { font-size:11px; padding:4px 8px; border:1px solid #2d354f; border-radius:999px; }
+  </style>
+</head>
+<body>
+<div class="app">
+  <h2>📸 Snapverse</h2>
+  <div id="auth" class="card">
+    <div class="row"><button onclick="switchAuth('login')">Login</button><button onclick="switchAuth('signup')">Sign Up</button><button onclick="googleLogin()">Google Login</button></div>
+    <div id="authForm"></div>
+  </div>
+
+  <div id="main" class="hidden">
+    <div class="nav">
+      <button onclick="show('feed')">Feed</button><button onclick="show('search')">Search</button><button onclick="showMe()">Profile</button><button onclick="show('chat')">Chat</button><button onclick="loadNotifications();show('notif')">Notifications</button><button onclick="show('settings')">Settings</button>
+    </div>
+
+    <section id="feed"></section>
+    <section id="search" class="hidden card">
+      <input placeholder="Search users" oninput="searchUsers(this.value)"><div id="searchResults"></div>
+    </section>
+    <section id="profile" class="hidden"></section>
+    <section id="chat" class="hidden card">
+      <input id="chatUserId" placeholder="User ID"><button onclick="loadChat()">Load Chat</button>
+      <div id="presence" class="meta"></div>
+      <div id="chatMessages"></div>
+      <input id="chatText" placeholder="Message"><button onclick="sendMsg()">Send</button>
+    </section>
+    <section id="notif" class="hidden card"><button onclick="markRead()">Mark all read</button><div id="notifList"></div></section>
+    <section id="settings" class="hidden card">
+      <h4>Change Password</h4>
+      <input id="curp" type="password" placeholder="Current"><input id="newp" type="password" placeholder="New"><button onclick="changePassword()">Update Password</button>
+      <h4>Notifications</h4><select id="notifEnabled"><option value="1">Enabled</option><option value="0">Disabled</option></select><button onclick="updateNotif()">Save</button>
+      <button onclick="logout()">Logout</button>
+    </section>
+  </div>
+</div>
+
+<script>
+let token = localStorage.getItem('token') || '';
+let me = null;
+let offset = 0;
+let loadingFeed = false;
+let socket = null;
+
+function el(id){return document.getElementById(id)}
+function api(path, opts={}) { return fetch(path, { ...opts, headers: { ...(opts.headers||{}), 'Content-Type': opts.body instanceof FormData ? undefined : 'application/json', Authorization: token ? `Bearer ${token}` : '' }}) }
+function show(id){['feed','search','profile','chat','notif','settings'].forEach(s=>el(s).classList.add('hidden')); el(id).classList.remove('hidden')}
+function switchAuth(mode){
+  el('authForm').innerHTML = mode==='signup' ? `
+    <input id=u placeholder=Username><input id=e placeholder=Email><input id=p type=password placeholder=Password>
+    <button onclick="signup()">Create account</button><div class=meta>Username: letters/numbers/underscore only.</div>` : `
+    <input id=e placeholder=Email><input id=p type=password placeholder=Password><button onclick="login()">Login</button><button onclick="forgot()">Forgot password</button>`;
+}
+switchAuth('login');
+
+async function signup(){ const r=await api('/api/auth/signup',{method:'POST',body:JSON.stringify({username:u.value,email:e.value,password:p.value})}); alert(JSON.stringify(await r.json())); }
+async function forgot(){ const r=await api('/api/auth/forgot-password',{method:'POST',body:JSON.stringify({email:e.value})}); alert(JSON.stringify(await r.json())); }
+async function googleLogin(){ const email=prompt('Google email'); if(!email) return; const r=await api('/api/auth/google',{method:'POST',body:JSON.stringify({email})}); const j=await r.json(); if(j.token){token=j.token;localStorage.setItem('token',token);await initApp();} }
+async function login(){ const r=await api('/api/auth/login',{method:'POST',body:JSON.stringify({email:e.value,password:p.value})}); const j=await r.json(); if(!j.token) return alert(j.error||'Login failed'); token=j.token; localStorage.setItem('token',token); await initApp(); }
+
+function renderPost(p){
+  return `<div class=card id=post-${p.id}><div><b>@${p.username}</b> <span class=meta>${new Date(p.created_at).toLocaleString()}</span></div>
+    <div>${(p.caption||'').replace(/</g,'&lt;')}</div>
+    ${p.media_url ? (p.media_type==='video' ? `<video class=post-media controls src='${p.media_url}'></video>` : `<img class=post-media loading='lazy' src='${p.media_url}'>`) : ''}
+    <div class=row>
+      <button class='like ${p.liked?'liked':''}' onclick='toggleLike(${p.id}, this)'>❤️ ${p.like_count}</button>
+      <button onclick='openComments(${p.id})'>💬 ${p.comment_count}</button>
+      <button onclick='navigator.share ? navigator.share({title:"Snapverse",url:location.href}) : alert("Copy URL manually")'>📤 Share</button>
+    </div>
+    <div id='comments-${p.id}'></div>
+  </div>`;
+}
+
+async function loadFeed(reset=false){
+  if(loadingFeed) return; loadingFeed=true;
+  if(reset){offset=0;el('feed').innerHTML=createPostComposer();}
+  const r=await api(`/api/feed?offset=${offset}&limit=10`); const posts=await r.json();
+  posts.forEach(p=>el('feed').insertAdjacentHTML('beforeend',renderPost(p)));
+  offset += posts.length; loadingFeed=false;
+}
+
+function createPostComposer(){ return `<div class=card><h4>Create Post</h4><input id=caption placeholder='Write a caption with #hashtags'><input id=media type=file accept='image/*,video/*'><button onclick='createPost()'>Post</button></div>` }
+
+async function createPost(){ const fd=new FormData(); fd.append('caption',caption.value); if(media.files[0]) fd.append('media',media.files[0]); const r=await fetch('/api/posts',{method:'POST',headers:{Authorization:`Bearer ${token}`},body:fd}); const j=await r.json(); if(j.id){loadFeed(true)} else alert(j.error||'Failed'); }
+async function toggleLike(id,btn){ const optimistic = btn.classList.toggle('liked'); const n=parseInt(btn.textContent.replace(/\D/g,'')) + (optimistic?1:-1); btn.textContent=`❤️ ${n}`; const r=await api(`/api/posts/${id}/like`,{method:'POST'}); const j=await r.json(); if(j.error) return alert(j.error); btn.classList.toggle('liked', j.liked); btn.textContent=`❤️ ${j.like_count}`; }
+
+async function openComments(id){ const box=el(`comments-${id}`); const r=await api(`/api/posts/${id}/comments`); const arr=await r.json(); box.innerHTML = `<div>${arr.map(c=>`<div class='meta'><b>@${c.username}</b>: ${c.text} ${c.user_id===me.id?`<button onclick='deleteComment(${c.id},${id})'>Delete</button>`:''}</div>`).join('')}</div><div class=row><input id='comment-${id}' placeholder='Add comment'><button onclick='addComment(${id})'>Send</button></div>`;
+}
+async function addComment(id){ const text=el(`comment-${id}`).value; const r=await api(`/api/posts/${id}/comments`,{method:'POST',body:JSON.stringify({text})}); const j=await r.json(); if(j.error) return alert(j.error); openComments(id); }
+async function deleteComment(id,postId){ await api(`/api/comments/${id}`,{method:'DELETE'}); openComments(postId); }
+
+async function searchUsers(q){ if(!q) return el('searchResults').innerHTML=''; const r=await api(`/api/users/search?q=${encodeURIComponent(q)}`); const users=await r.json(); el('searchResults').innerHTML=users.map(u=>`<div class='card' onclick='viewProfile(${u.id})'>@${u.username}<div class=meta>${u.bio||''}</div></div>`).join(''); }
+async function showMe(){ viewProfile(me.id) }
+async function viewProfile(id){ show('profile'); const r=await api(`/api/users/${id}`); const {user,posts,isFollowing}=await r.json();
+  el('profile').innerHTML = `<div class=card><h3>@${user.username}</h3><div>${user.bio||''}</div><div class=meta>${user.followers_count} followers · ${user.following_count} following</div>
+    ${id===me.id ? `<h4>Edit profile</h4><input id='newUsername' placeholder='Username'><input id='newBio' placeholder='Bio'><input id='newPic' type='file'><button onclick='editProfile()'>Save</button>` : `<button onclick='toggleFollow(${id})'>${isFollowing?'Unfollow':'Follow'}</button>`}
+  </div><div>${posts.map(renderPost).join('')}</div>`;
+}
+async function editProfile(){ const fd=new FormData(); if(newUsername.value) fd.append('username',newUsername.value); if(newBio.value) fd.append('bio',newBio.value); if(newPic.files[0]) fd.append('profile_picture',newPic.files[0]); const r=await fetch('/api/me',{method:'PUT',headers:{Authorization:`Bearer ${token}`},body:fd}); const j=await r.json(); if(j.error) return alert(j.error); me=j; alert('Profile updated'); showMe(); }
+async function toggleFollow(id){ const r=await api(`/api/users/${id}/follow`,{method:'POST'}); const j=await r.json(); if(j.error) return alert(j.error); viewProfile(id); }
+
+async function loadChat(){ const id=chatUserId.value; if(!id) return; const p=await api(`/api/presence/${id}`); const pres=await p.json(); el('presence').textContent = pres.online ? 'Online now' : `Last seen ${new Date(pres.lastSeen).toLocaleString()}`; const r=await api(`/api/chats/${id}`); const arr=await r.json(); el('chatMessages').innerHTML=arr.map(m=>`<div class='meta'>${m.sender_id===me.id?'You':'Them'}: ${m.text || '[image]'} </div>`).join(''); }
+async function sendMsg(){ const id=chatUserId.value; const text=chatText.value; const r=await api(`/api/chats/${id}`,{method:'POST',body:JSON.stringify({text})}); const j=await r.json(); if(j.error) return alert(j.error); chatText.value=''; loadChat(); }
+
+async function loadNotifications(){ const r=await api('/api/notifications'); const arr=await r.json(); el('notifList').innerHTML = arr.map(n=>`<div class='card'><span class='pill'>${n.type}</span> @${n.actor_username} · ${new Date(n.created_at).toLocaleString()}</div>`).join(''); }
+async function markRead(){ await api('/api/notifications/read',{method:'POST'}); loadNotifications(); }
+
+async function changePassword(){ const r=await api('/api/me/password',{method:'POST',body:JSON.stringify({currentPassword:curp.value,newPassword:newp.value})}); alert(JSON.stringify(await r.json())); }
+async function updateNotif(){ const enabled = notifEnabled.value==='1'; const r=await api('/api/me/notifications',{method:'PUT',body:JSON.stringify({enabled})}); alert(JSON.stringify(await r.json())); }
+function logout(){ token=''; localStorage.removeItem('token'); location.reload(); }
+
+async function initApp(){
+  const r=await api('/api/me'); if(!r.ok){return}
+  me=await r.json();
+  el('auth').classList.add('hidden'); el('main').classList.remove('hidden');
+  show('feed');
+  await loadFeed(true);
+  window.onscroll = () => { if(window.innerHeight + window.scrollY >= document.body.offsetHeight - 120) loadFeed(); };
+
+  socket = io({ auth: { token }});
+  socket.on('chat:new', msg => { if(String(msg.sender_id)===chatUserId.value || String(msg.receiver_id)===chatUserId.value) loadChat(); });
+  socket.on('notification:new', _ => loadNotifications());
+  socket.on('presence:update', ({userId,online,lastSeen}) => { if(String(userId)===chatUserId.value) el('presence').textContent = online ? 'Online now' : `Last seen ${new Date(lastSeen).toLocaleString()}`;});
+  socket.onAny((event,payload)=>{ if(event.includes(':likes')){ const btn=document.querySelector(`#post-${payload.postId} .like`); if(btn) btn.textContent=`❤️ ${payload.like_count}`; } if(event.includes(':comment:new')){} });
+}
+if(token) initApp();
+</script>
+</body>
+</html>
